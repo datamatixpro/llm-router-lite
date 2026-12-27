@@ -1,0 +1,6 @@
+{"prompt": "Classify this support ticket sentiment as positive, neutral, or negative: Thanks for the fast refund!", "output_tokens": 20}
+{"prompt": "Extract the invoice number and due date from: Invoice #INV-9021 due 2027-01-15.", "output_tokens": 40}
+{"prompt": "Write a polite 3-sentence follow-up email thanking a prospect for attending our demo.", "output_tokens": 120}
+{"prompt": "Convert this CSV schema into a strict JSON Schema with required properties and enum validation.", "output_tokens": 300}
+{"prompt": "Refactor this Python async worker pool to prevent race conditions:\n```python\nasync def run(jobs):\n    return await asyncio.gather(*jobs)\n```\n1. Add bounded concurrency\n2. Add graceful cancellation\n3. Handle partial failures", "tool_count": 3, "output_tokens": 600}
+{"prompt": "Conduct a formal security audit and threat model for a multi-tenant agentic SQL execution gateway. Prove invariants against prompt injection, analyze adversarial bypass vectors, and derive a zero-trust isolation architecture step-by-step.", "tool_count": 8, "output_tokens": 1200}

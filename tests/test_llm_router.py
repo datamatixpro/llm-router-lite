@@ -1,0 +1,175 @@
+"""Comprehensive test suite for llm-router-lite."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from llm_router_lite import (
+    AllTargetsFailedError,
+    CircuitState,
+    ComplexityTier,
+    ModelRouter,
+    ModelTarget,
+    classify_prompt,
+)
+from llm_router_lite.cli import main as cli_main
+
+
+def test_classifier_simple_prompt() -> None:
+    res = classify_prompt("Translate 'hello world' to Spanish.")
+    assert res.tier == ComplexityTier.SIMPLE
+    assert 0 <= res.score <= 24
+    assert res.estimated_tokens > 0
+
+
+def test_classifier_moderate_prompt() -> None:
+    prompt = (
+        "Generate a strict JSON Schema for an invoice object with customer_id, line_items, and total.\n"
+        "1. Include required fields\n2. Add regex pattern for currency codes\n3. Handle edge cases."
+    )
+    res = classify_prompt(prompt, tool_count=2)
+    assert res.tier in (ComplexityTier.MODERATE, ComplexityTier.COMPLEX)
+    assert res.signals["structured_schema"] > 0
+    assert res.signals["multi_step"] > 0
+
+
+def test_classifier_complex_code_and_tools() -> None:
+    prompt = (
+        "Refactor this async Python service:\n```python\n"
+        "async def sync_records(db, items):\n"
+        "    for i in items:\n"
+        "        await db.execute('SELECT * FROM orders JOIN users')\n"
+        "```\n1. Batch queries\n2. Add strict JSON Schema validation\n3. Analyze trade-offs and edge cases."
+    )
+    res = classify_prompt(prompt, tool_count=6)
+    assert res.tier in (ComplexityTier.COMPLEX, ComplexityTier.REASONING)
+    assert res.signals["code_density"] >= 8
+    assert res.signals["tool_schemas"] == 24
+
+
+def test_classifier_reasoning_tier() -> None:
+    prompt = (
+        "Prove by formal verification and first principles that this consensus protocol has no deadlock "
+        "or race condition under adversarial Byzantine faults. Derive a counterexample if O(n^2) message "
+        "complexity is violated, compute the Bayesian probability of liveness failure, and synthesize a "
+        "complete threat model and security audit step-by-step:\n1. Invariants\n2. Proof\n3. Trade-offs"
+    )
+    res = classify_prompt(prompt, tool_count=6, expected_output_tokens=2000)
+    assert res.tier == ComplexityTier.REASONING
+    assert res.score >= 75
+
+
+def test_router_automatic_fallback_on_provider_error() -> None:
+    router = ModelRouter(baseline_model="grok-3", failure_threshold=2)
+
+    def flaky_invoker(target: ModelTarget, prompt: str) -> str:
+        if target.key == "xai/grok-3-mini":
+            raise TimeoutError("upstream timeout")
+        return f"ok from {target.key}"
+
+    res = router.route("What is 2 + 2?", flaky_invoker)
+    assert res.fallback_used is True
+    assert res.target.key == "google/gemini-2.5-flash"
+    assert len(res.attempts) == 2
+    assert res.attempts[0].success is False
+    assert res.attempts[1].success is True
+    assert res.saved_usd > 0
+
+
+def test_circuit_breaker_opens_and_recovers_after_cooldown() -> None:
+    now = [100.0]
+    router = ModelRouter(
+        baseline_model="grok-3",
+        failure_threshold=2,
+        cooldown_seconds=10.0,
+        clock=lambda: now[0],
+    )
+
+    def fail_primary(target: ModelTarget, prompt: str) -> str:
+        if target.key == "xai/grok-3-mini":
+            raise RuntimeError("500 internal error")
+        return "fallback ok"
+
+    router.route("hi", fail_primary)
+    router.route("hello", fail_primary)
+    assert router.breaker.state("xai/grok-3-mini") == CircuitState.OPEN
+
+    res = router.route("ping", fail_primary)
+    assert res.fallback_used is False
+    assert res.target.key == "google/gemini-2.5-flash"
+    assert len(res.attempts) == 1
+
+    now[0] += 15.0
+    assert router.breaker.state("xai/grok-3-mini") == CircuitState.HALF_OPEN
+    res2 = router.route("ping", lambda t, p: "recovered")
+    assert res2.target.key == "xai/grok-3-mini"
+    assert router.breaker.state("xai/grok-3-mini") == CircuitState.CLOSED
+
+
+def test_latency_slo_circuit_breaker() -> None:
+    now = [0.0]
+    router = ModelRouter(
+        baseline_model="grok-3",
+        slo_breach_threshold=2,
+        cooldown_seconds=30.0,
+        clock=lambda: now[0],
+    )
+
+    def slow_primary(target: ModelTarget, prompt: str) -> str:
+        if target.key == "xai/grok-3-mini":
+            now[0] += 2.5
+        else:
+            now[0] += 0.2
+        return "done"
+
+    r1 = router.route("hello", slow_primary)
+    r2 = router.route("hello", slow_primary)
+    assert r1.slo_breached is True
+    assert r2.slo_breached is True
+    assert router.breaker.state("xai/grok-3-mini") == CircuitState.OPEN
+
+    r3 = router.route("hello", slow_primary)
+    assert r3.target.key == "google/gemini-2.5-flash"
+    assert r3.slo_breached is False
+
+
+def test_all_targets_failed_raises() -> None:
+    t1 = ModelTarget("p1", "m1", 1.0, 2.0, 1000.0, (ComplexityTier.SIMPLE,), priority=1)
+    router = ModelRouter([t1])
+    with pytest.raises(AllTargetsFailedError) as exc_info:
+        router.route("hi", lambda t, p: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert len(exc_info.value.attempts) == 1
+
+
+def test_savings_report_analytics() -> None:
+    router = ModelRouter(baseline_model="grok-3")
+    for _ in range(5):
+        router.route("Summarize this short note.", lambda t, p: {"output_tokens": 200})
+    rep = router.report()
+    assert rep.total_requests == 5
+    assert rep.tier_counts["SIMPLE"] == 5
+    assert rep.total_saved_usd > 0
+    assert rep.savings_pct > 80.0
+
+
+def test_cli_route_and_bench_savings(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli_main(["route", "--prompt", "Summarize this memo.", "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["classification"]["tier"] == "SIMPLE"
+    assert data["savings_pct"] > 0
+
+    dataset = tmp_path / "prompts.jsonl"
+    dataset.write_text(
+        json.dumps({"prompt": "Say hi", "output_tokens": 50}) + "\n"
+        + json.dumps({"prompt": "Prove this theorem using Bayesian probability and formal verification", "tool_count": 5, "output_tokens": 500}) + "\n",
+        encoding="utf-8",
+    )
+    rc2 = cli_main(["bench-savings", str(dataset), "--json"])
+    assert rc2 == 0
+    bench = json.loads(capsys.readouterr().out)
+    assert bench["prompts_evaluated"] == 2
+    assert bench["saved_usd"] > 0
